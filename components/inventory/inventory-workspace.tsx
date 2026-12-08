@@ -3,6 +3,7 @@
 import { Notice, type NoticeMsg } from "@/components/notice";
 import { useLeaveGuard } from "@/lib/hooks/use-leave-guard";
 import { flashRow } from "@/lib/hooks/flash-row";
+import { planFillFromPlanned, remainingPlanned } from "@/lib/stock/fill-planned";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { saveStockMonth } from "@/lib/actions/stock";
@@ -191,6 +192,7 @@ export function InventoryWorkspace({
   }, [notice]);
   const [uploadOpen, setUploadOpen] = useState(false);
   const [addOpen, setAddOpen] = useState(false);
+  const [fillOpen, setFillOpen] = useState(false);
   const [linkOpen, setLinkOpen] = useState(() => justLinked.ids.size > 0);
   const tempSeq = useRef(0);
 
@@ -483,17 +485,37 @@ export function InventoryWorkspace({
     return m;
   }, [rows, planned]);
   const from = todayDay ?? 32;
-  const futurePlanned = (p: Record<number, number> | undefined) => {
-    if (!p) return 0;
-    let s = 0;
-    for (const [d, q] of Object.entries(p)) if (Number(d) >= from) s += q;
-    return s;
-  };
+  // 생산 예정 = 오늘 이후, 아직 실적을 적지 않은 날의 계획 수량 (실적을 적은 날을 예상 재고에 두 번 더하지 않는다)
+  const futurePlanned = (p: Record<number, number> | undefined, r: RowState) => remainingPlanned(r.days, p, from);
   const grandPlanned = useMemo(() => {
     let s = 0;
-    for (const p of plannedByRow.values()) for (const [d, q] of Object.entries(p)) if (Number(d) >= from) s += q;
+    for (const r of rows) s += remainingPlanned(r.days, plannedByRow.get(r.key), from);
     return s;
-  }, [plannedByRow, from]);
+  }, [rows, plannedByRow, from]);
+  /** 「계획대로 생산」을 쓸 수 있는 마지막 날: 오늘까지(지난 달이면 말일, 다음 달이면 0) */
+  const fillLastDay = Math.min(dayCount, todayDay ?? dayCount);
+
+  /** 「계획대로 생산」: 고른 날짜의 계획 수량을 비어 있는 생산 칸에 채운다. 저장은 하지 않는다(사람이 확인하고 저장) */
+  function fillFromPlan(fromDay: number, toDay: number) {
+    const plan = planFillFromPlanned(rows, plannedByRow, fromDay, toDay, fillLastDay);
+    if (!plan.cells.length) return;
+    const byKey = new Map<string, { day: number; qty: number }[]>();
+    for (const c of plan.cells) byKey.set(c.key, [...(byKey.get(c.key) ?? []), { day: c.day, qty: c.qty }]);
+    setRows((prev) =>
+      prev.map((r) => {
+        const list = byKey.get(r.key);
+        if (!list) return r;
+        const days = { ...r.days };
+        for (const { day, qty } of list) days[day] = [qty, days[day]?.[1] ?? 0];
+        return { ...r, days };
+      }),
+    );
+    setFillOpen(false);
+    setSearch("");
+    setLinkFilter("all");
+    setFocusKey(plan.cells[0].key);
+    setMsg({ tone: "ok", text: `계획 수량을 생산 칸 ${plan.cells.length}곳에 채웠습니다 (합계 ${fmtInt(plan.totalQty)}본). 노란 칸을 확인하고, 실제와 다르면 고친 뒤 「저장」을 눌러야 실적으로 기록됩니다.` });
+  }
   const fixedCols = 16; // 접기 버튼 포함 고정 열 수(합계 행 colSpan 계산용)
 
   return (
@@ -583,6 +605,9 @@ export function InventoryWorkspace({
                 onClick={() => setLinkOpen(true)}
               >
                 제품 자동 연결
+              </Button>
+              <Button size="sm" data-testid="stock-fill-open" title="확정된 생산계획의 수량을 생산 실적 칸에 채워 넣습니다. 확인한 뒤 「저장」을 눌러야 기록됩니다" onClick={() => setFillOpen(true)}>
+                계획대로 생산
               </Button>
               <Button size="sm" data-testid="stock-add-open" onClick={() => setAddOpen(true)}>
                 품목 추가
@@ -698,7 +723,7 @@ export function InventoryWorkspace({
                       <td className={cx(td, "text-right font-semibold")}>{fmtInt(st.shipped)}</td>
                       <td className={cx(td, "sticky left-[268px] w-[96px] min-w-[96px] shadow-[2px_0_0_0_var(--border-strong)] z-10 bg-brand-tint text-right font-semibold")}>{fmtInt(st.current)}</td>
                       <td className={cx(td, "text-right italic text-text-faint")}>{(() => {
-                        const v = all.reduce((a, r) => a + futurePlanned(plannedByRow.get(r.key)), 0);
+                        const v = all.reduce((a, r) => a + futurePlanned(plannedByRow.get(r.key), r), 0);
                         return v ? fmtInt(v) : "";
                       })()}</td>
                       <td className={td} />
@@ -799,6 +824,17 @@ export function InventoryWorkspace({
           }}
         />
       ) : null}
+      {fillOpen ? (
+        <FillPlannedDialog
+          yearMonth={yearMonth}
+          lastDay={fillLastDay}
+          defaultDay={Math.max(1, fillLastDay)}
+          sources={plannedSources ?? []}
+          preview={(a, b) => planFillFromPlanned(rows, plannedByRow, a, b, fillLastDay)}
+          onApply={fillFromPlan}
+          onClose={() => setFillOpen(false)}
+        />
+      ) : null}
       {addOpen ? (
         <AddItemDialog
           sections={Array.from(new Set(rows.map((r) => r.section)))}
@@ -873,8 +909,7 @@ function LinkedName({ name, just }: { name: string; just: boolean }) {
 
 const Row = memo(function Row({ row, orig, dayList, canWrite, editingField, onEdit, onCommit, onRemove, onProduct, products, belowSafety, safetyStock, planned, plannedFrom, justLinked }: RowProps) {
   const t = totalsOf(row);
-  let plannedTotal = 0;
-  if (planned) for (const [d, q] of Object.entries(planned)) if (Number(d) >= plannedFrom) plannedTotal += q;
+  const plannedTotal = remainingPlanned(row.days, planned, plannedFrom);
   const isNew = !orig;
   // 제품 목록 select 는 누를 때만 그린다(행마다 그리면 수백 행에서 느려진다)
   const [picking, setPicking] = useState(false);
@@ -1323,6 +1358,117 @@ function AddItemDialog({
           </Button>
           <Button size="sm" variant="primary" data-testid="stock-add-submit" disabled={busy || !form.name.trim()} onClick={submit}>
             {busy ? "저장 중…" : "추가"}
+          </Button>
+        </div>
+      </Card>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// 계획대로 생산: 날짜를 고르면 확정 계획 수량을 생산 실적 칸에 채워 넣는다(저장은 사람이 한다)
+// ---------------------------------------------------------------------------
+function FillPlannedDialog({
+  yearMonth,
+  lastDay,
+  defaultDay,
+  sources,
+  preview,
+  onApply,
+  onClose,
+}: {
+  yearMonth: string;
+  /** 채울 수 있는 마지막 날(오늘). 0 이면 아직 시작하지 않은 달 */
+  lastDay: number;
+  defaultDay: number;
+  sources: string[];
+  preview: (fromDay: number, toDay: number) => ReturnType<typeof planFillFromPlanned>;
+  onApply: (fromDay: number, toDay: number) => void;
+  onClose: () => void;
+}) {
+  const [fromDay, setFromDay] = useState(defaultDay);
+  const [toDay, setToDay] = useState(defaultDay);
+  const month = Number(yearMonth.slice(5, 7));
+  const plan = lastDay >= 1 ? preview(fromDay, toDay) : { cells: [], skipped: [], totalQty: 0 };
+  const dayOptions = Array.from({ length: Math.max(lastDay, 0) }, (_, i) => i + 1);
+  // 품목별로 묶어 보여준다
+  const byItem = new Map<string, { name: string; days: number[]; qty: number }>();
+  for (const c of plan.cells) {
+    const cur = byItem.get(c.key) ?? { name: c.name, days: [], qty: 0 };
+    cur.days.push(c.day);
+    cur.qty += c.qty;
+    byItem.set(c.key, cur);
+  }
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 p-4" role="dialog" aria-modal="true" aria-label="계획대로 생산">
+      <Card className="flex max-h-[86vh] w-full max-w-xl flex-col p-5 text-sm">
+        <h2 className="text-base font-semibold text-brand-deep">계획대로 생산</h2>
+        <p className="mt-1 text-xs text-text-muted">
+          확정된 생산계획의 수량을 생산 실적 칸에 채워 넣습니다. 이미 실적이 적힌 칸은 건드리지 않습니다. 채운 칸은 노랗게 표시되고, 실제 생산량과 다르면 고친 뒤 <b>「저장」을 눌러야</b> 기록됩니다.
+        </p>
+        {lastDay < 1 ? (
+          <p className="mt-4 rounded-[var(--radius-sm)] bg-bg-sub px-3 py-3 text-xs text-text-muted">아직 시작하지 않은 달입니다. 생산한 날이 지난 뒤에 쓸 수 있습니다.</p>
+        ) : (
+          <>
+            <div className="mt-4 flex flex-wrap items-center gap-2 text-xs">
+              <span className="text-text-muted">{month}월</span>
+              <select aria-label="시작일" className={`${inputSmClass} w-20`} value={fromDay} onChange={(e) => setFromDay(Number(e.target.value))}>
+                {dayOptions.map((d) => (
+                  <option key={d} value={d}>
+                    {d}일
+                  </option>
+                ))}
+              </select>
+              <span>부터</span>
+              <select aria-label="종료일" className={`${inputSmClass} w-20`} value={toDay} onChange={(e) => setToDay(Number(e.target.value))}>
+                {dayOptions.map((d) => (
+                  <option key={d} value={d}>
+                    {d}일
+                  </option>
+                ))}
+              </select>
+              <span>까지</span>
+              <span className="ml-auto text-text-faint">오늘({lastDay}일)까지만 고를 수 있습니다</span>
+            </div>
+            <div className="mt-3 rounded-[var(--radius-sm)] bg-info-bg px-3 py-2 text-xs" data-testid="stock-fill-summary">
+              채울 칸 <b className="tnum">{plan.cells.length}</b>곳 · 품목 <b className="tnum">{byItem.size}</b>개 · 합계 <b className="tnum">{fmtInt(plan.totalQty)}</b>본
+              {plan.skipped.length ? <span className="text-text-muted"> · 이미 실적이 있어 건너뛰는 칸 {plan.skipped.length}곳</span> : null}
+            </div>
+            <div className="mt-2 min-h-0 flex-1 overflow-auto rounded-[var(--radius-sm)] border border-border">
+              {byItem.size === 0 ? (
+                <p className="p-5 text-center text-xs text-text-muted">
+                  이 날짜에는 채울 계획 수량이 없습니다. 확정된 계획이 없거나, 품목이 생산계획 제품과 연결되지 않았거나, 이미 실적을 적은 경우입니다.
+                </p>
+              ) : (
+                <table className="w-full border-separate border-spacing-0 text-xs">
+                  <thead className="sticky top-0 bg-bg-sub text-left text-[11px] text-text-muted">
+                    <tr>
+                      <th className="border-b border-border px-2 py-1.5 font-semibold">품목</th>
+                      <th className="border-b border-border px-2 py-1.5 font-semibold">날짜</th>
+                      <th className="border-b border-border px-2 py-1.5 text-right font-semibold">계획 수량</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {[...byItem.entries()].map(([k, v]) => (
+                      <tr key={k}>
+                        <td className="border-b border-border px-2 py-1 font-medium">{v.name}</td>
+                        <td className="border-b border-border px-2 py-1 text-text-muted">{v.days.map((d) => `${d}일`).join(", ")}</td>
+                        <td className="tnum border-b border-border px-2 py-1 text-right">{fmtInt(v.qty)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
+            {sources.length ? <p className="mt-2 text-[11px] text-text-faint">기준: 확정 계획 {sources.join(", ")}</p> : null}
+          </>
+        )}
+        <div className="mt-4 flex justify-end gap-2">
+          <Button size="sm" variant="ghost" onClick={onClose}>
+            닫기
+          </Button>
+          <Button size="sm" variant="primary" data-testid="stock-fill-apply" disabled={plan.cells.length === 0} onClick={() => onApply(fromDay, toDay)}>
+            {plan.cells.length ? `${plan.cells.length}칸 채우기` : "채울 칸 없음"}
           </Button>
         </div>
       </Card>
